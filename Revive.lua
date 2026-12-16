@@ -717,10 +717,129 @@ local LocalTab = Window:MakeTab({Name = "Local", Icon = "rbxassetid://4335489011
 
 Main:AddLabel("Original script by Giangplay — revived build")
 
+--=========================================================================
+-- SLAP AURA CORE
+--   single instance, generation-guarded, cooldown + per-target debounce,
+--   remote resolved once per sweep, friend lookups cached, fully pcall'd
+--=========================================================================
+local Aura = {
+    running = false,
+    busy    = false,
+    gen     = 0,
+    last    = {},   -- [player] = os.clock() of last slap
+    friends = {},   -- [player] = bool, invalidated on PlayerRemoving
+}
+
+local AURA_CD_MIN, AURA_CD_MAX, AURA_CD_DEF = 0.05, 2, 0.25
+
+local function auraCooldown()
+    local ms = tonumber(S.AuraCd) or (AURA_CD_DEF * 1000)
+    return math.clamp(ms / 1000, AURA_CD_MIN, AURA_CD_MAX)
+end
+
+local function auraIsFriend(p)
+    local cached = Aura.friends[p]
+    if cached ~= nil then return cached end
+    local ok, res = pcall(LP.IsFriendsWith, LP, p.UserId)
+    cached = (ok and res) and true or false
+    Aura.friends[p] = cached
+    return cached
+end
+
+local function auraRemote()
+    local g = glove()
+    local name = g and HIT[g]
+    if not name then return nil end
+    local r = getRemote(name)
+    if r and r:IsA("RemoteEvent") then return r end
+    return nil
+end
+
+Players.PlayerRemoving:Connect(function(p)
+    Aura.friends[p] = nil
+    Aura.last[p] = nil
+end)
+
+local function auraSweep()
+    if Aura.busy then return end
+    Aura.busy = true
+
+    local root = getRoot()
+    if not root or not alive() or not inArena() then
+        Aura.busy = false
+        return
+    end
+
+    local remote = auraRemote()
+    if not remote then
+        Aura.busy = false
+        return
+    end
+
+    local now     = os.clock()
+    local cd      = auraCooldown()
+    local reach   = tonumber(S.Reach) or 25
+    local strangersOnly = S.AuraFilter == "Strangers"
+    local origin  = root.Position
+
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP then
+            local c = p.Character
+            local hrp = c and c:FindFirstChild("HumanoidRootPart")
+            if hrp and c:FindFirstChild("entered") and not c:FindFirstChild("rock") then
+                local head = c:FindFirstChild("Head")
+                local valid = (not head) or (not head:FindFirstChild("UnoReverseCard"))
+                if valid and strangersOnly then valid = not auraIsFriend(p) end
+                if valid and (origin - hrp.Position).Magnitude <= reach then
+                    if now - (Aura.last[p] or 0) >= cd then
+                        Aura.last[p] = now
+                        local ok, err = pcall(remote.FireServer, remote, hrp, true)
+                        if not ok then warn("[NSV] aura slap failed: " .. tostring(err)) end
+                    end
+                end
+            end
+        end
+    end
+
+    Aura.busy = false
+end
+
+local function auraStop()
+    Aura.running = false
+    Aura.gen = Aura.gen + 1
+    Aura.busy = false
+    for k in pairs(Aura.last) do Aura.last[k] = nil end
+end
+
+local function auraStart()
+    if Aura.running then return end
+    Aura.running = true
+    Aura.gen = Aura.gen + 1
+    local gen = Aura.gen
+    task.spawn(function()
+        while Aura.running and Aura.gen == gen and S.Farm.Aura do
+            local started = os.clock()
+            local ok, err = pcall(auraSweep)
+            if not ok then
+                Aura.busy = false
+                warn("[NSV] aura sweep: " .. tostring(err))
+            end
+            local elapsed = os.clock() - started
+            local cd = auraCooldown()
+            if elapsed < cd then task.wait(cd - elapsed) end
+        end
+        if Aura.gen == gen then Aura.running = false end
+    end)
+end
+
 -- ---------- combat ----------
 Main:AddSlider({Name = "Aura reach", Min = 5, Max = 50, Default = 25, Increment = 1,
     Color = Color3.fromRGB(255, 255, 255), ValueName = "studs",
     Callback = function(v) S.Reach = v end})
+
+Main:AddSlider({Name = "Aura cooldown", Min = 50, Max = 2000, Default = 250, Increment = 50,
+    Color = Color3.fromRGB(255, 255, 255), ValueName = "ms",
+    Callback = function(v) S.AuraCd = v end})
 
 Main:AddDropdown({Name = "Aura target", Default = "Everyone", Options = {"Everyone", "Strangers"},
     Callback = function(v) S.AuraFilter = v end})
@@ -728,28 +847,7 @@ S.AuraFilter = "Everyone"
 
 Main:AddToggle({Name = "Slap aura", Default = false, Callback = function(v)
     S.Farm.Aura = v
-    if not v then return end
-    task.spawn(function()
-        while S.Farm.Aura do
-            local root = getRoot()
-            if root and alive() and inArena() then
-                for _, p in ipairs(Players:GetPlayers()) do
-                    local c = p.Character
-                    local hrp = c and c:FindFirstChild("HumanoidRootPart")
-                    local head = c and c:FindFirstChild("Head")
-                    if p ~= LP and hrp and c:FindFirstChild("entered") and not c:FindFirstChild("rock") then
-                        local skip = S.AuraFilter == "Strangers" and LP:IsFriendsWith(p.UserId)
-                        if not skip and (not head or not head:FindFirstChild("UnoReverseCard")) then
-                            if (root.Position - hrp.Position).Magnitude <= (S.Reach or 25) then
-                                slap(hrp, true)
-                            end
-                        end
-                    end
-                end
-            end
-            task.wait(0.1)
-        end
-    end)
+    if v then auraStart() else auraStop() end
 end})
 
 Main:AddToggle({Name = "Ability spam", Default = false, Callback = function(v)
